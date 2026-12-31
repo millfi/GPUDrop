@@ -32,6 +32,7 @@ function createApp(overrides = {}) {
   let cursor = 0;
   let effects = [];
   const players = [];
+  const document = new EventTarget();
   const exports = [];
   const canvas = { width: 640, height: 360, getContext: () => ({ clearRect() {} }) };
   const react = {
@@ -73,7 +74,8 @@ function createApp(overrides = {}) {
     },
     './overlay': { ...overlay, drawOverlay() {}, renderChart() {}, saveOverlayLayout() {} },
   }, {
-    document: { addEventListener() {}, removeEventListener() {} },
+    document,
+    ...overrides.timers,
     alert: message => { throw new Error(message); },
   }).default;
   let tree;
@@ -101,7 +103,7 @@ function createApp(overrides = {}) {
     return node;
   }
   render();
-  return { render, find, players, exports, nodes: () => walk(tree) };
+  return { render, find, players, exports, document, nodes: () => walk(tree) };
 }
 
 module.exports = { loadSource, createApp };

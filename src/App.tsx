@@ -29,6 +29,7 @@ import {
 } from "./overlay";
 
 const EVENTS_CAP = 100;
+const SEEK_PREVIEW_INTERVAL_MS = 50;
 const FPS_AXIS_LIMITS = { min: 0, max: 240 };
 const FT_AXIS_LIMITS = { min: 0, max: 200 };
 const HISTORY_AXIS_LIMITS = { min: 10, max: 1200 };
@@ -115,7 +116,10 @@ export default function App() {
   const overlayLayoutRef = useRef(overlayLayout);
   const previewOverlayVisibleRef = useRef(previewOverlayVisible);
   const layoutEditingRef = useRef(layoutEditing);
-  const seekRequestIdRef = useRef(0);
+  const pendingSeekRef = useRef<{ timestamp: number; clearEvents: boolean } | null>(null);
+  const seekBusyRef = useRef(false);
+  const seekTimerRef = useRef<number | undefined>(undefined);
+  const seekPointerRef = useRef<number | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
   const maskStartRef = useRef<{ x: number; y: number } | null>(null);
   const overlayDragRef = useRef<OverlayDragState | null>(null);
@@ -135,7 +139,10 @@ export default function App() {
   useEffect(() => {
     return () => {
       exportAbortRef.current?.abort();
-      playerRef.current?.stop();
+      resetSeekQueue();
+      const player = playerRef.current;
+      playerRef.current = null;
+      player?.stop();
     };
   }, []);
 
@@ -177,9 +184,21 @@ export default function App() {
       setPlayerControlsVisible(videoPanel.contains(e.target as Node));
     };
 
+    const finishSeekDrag = (e: PointerEvent) => {
+      if (seekPointerRef.current !== e.pointerId) return;
+      seekPointerRef.current = null;
+      clearTimeout(seekTimerRef.current);
+      seekTimerRef.current = undefined;
+      if (pendingSeekRef.current) void runPendingSeek();
+      else if (statsRef.current) syncSeekValue(statsRef.current.timestamp);
+    };
     document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("pointerup", finishSeekDrag, true);
+    document.addEventListener("pointercancel", finishSeekDrag, true);
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("pointerup", finishSeekDrag, true);
+      document.removeEventListener("pointercancel", finishSeekDrag, true);
     };
   }, []);
 
@@ -240,7 +259,7 @@ export default function App() {
     const { resetFileInput = true } = options;
     exportAbortRef.current?.abort();
     exportAbortRef.current = null;
-    seekRequestIdRef.current++;
+    resetSeekQueue();
     const previousPlayer = playerRef.current;
     playerRef.current = null;
     previousPlayer?.stop();
@@ -296,7 +315,7 @@ export default function App() {
     setStats(null);
     setDuration(0);
     setSeekValue(0);
-    seekRequestIdRef.current++;
+    resetSeekQueue();
     setSeeking(false);
     setLoading(true);
     setMaskEditing(false);
@@ -327,15 +346,13 @@ export default function App() {
       },
       onEnd: () => {
         if (playerRef.current !== player) return;
-        seekRequestIdRef.current++;
-        setSeeking(false);
         setRunning(false);
         setLoading(false);
       },
       onReady: ({ timestamp, duration }) => {
         if (playerRef.current !== player) return;
         setDuration(duration);
-        setSeekValue(timestamp);
+        syncSeekValue(timestamp);
       },
       onPausedChange: (nextPaused) => {
         if (playerRef.current === player) setPaused(nextPaused);
@@ -387,26 +404,68 @@ export default function App() {
     startSeek(timestamp);
   };
 
+  function resetSeekQueue() {
+    clearTimeout(seekTimerRef.current);
+    seekTimerRef.current = undefined;
+    seekPointerRef.current = null;
+    pendingSeekRef.current = null;
+    seekBusyRef.current = false;
+  }
+
+  function syncSeekValue(timestamp: number) {
+    if (seekPointerRef.current === null && !pendingSeekRef.current && !seekBusyRef.current) {
+      setSeekValue(timestamp);
+    }
+  }
+
   const startSeek = (
     timestamp: number,
     options: { clearEvents?: boolean } = {},
   ) => {
     setSeekValue(timestamp);
-    resetAnalysisHistory();
-    if (options.clearEvents) setEvents([]);
-
-    const player = playerRef.current;
-    if (!player) return;
-
-    const requestId = ++seekRequestIdRef.current;
+    if (!playerRef.current) return;
+    // Keep only the newest target while a preview is scheduled or decoding.
+    pendingSeekRef.current = { timestamp, clearEvents: !!options.clearEvents };
     setSeeking(true);
-    void player
-      .seek(timestamp)
-      .catch(console.error)
-      .finally(() => {
-        if (seekRequestIdRef.current === requestId) setSeeking(false);
-      });
+    scheduleSeek();
   };
+
+  function scheduleSeek() {
+    if (seekBusyRef.current || seekTimerRef.current !== undefined) return;
+    if (seekPointerRef.current === null) {
+      void runPendingSeek();
+      return;
+    }
+    seekTimerRef.current = setTimeout(() => {
+      seekTimerRef.current = undefined;
+      void runPendingSeek();
+    }, SEEK_PREVIEW_INTERVAL_MS);
+  }
+
+  async function runPendingSeek() {
+    const player = playerRef.current;
+    const target = pendingSeekRef.current;
+    if (!player || !target || seekBusyRef.current) return;
+    pendingSeekRef.current = null;
+    seekBusyRef.current = true;
+    resetAnalysisHistory();
+    if (target.clearEvents) setEvents([]);
+    try {
+      await player.seek(target.timestamp);
+    } catch (error) {
+      console.error(error);
+    } finally {
+      if (playerRef.current === player) {
+        seekBusyRef.current = false;
+        if (pendingSeekRef.current) {
+          scheduleSeek();
+        } else {
+          setSeeking(false);
+          if (statsRef.current) syncSeekValue(statsRef.current.timestamp);
+        }
+      }
+    }
+  }
 
   const startExport = async () => {
     if (!file || loading || seeking || exporting || (running && !paused)) return;
@@ -638,7 +697,7 @@ export default function App() {
   const updateStats = (s: Stats, e?: StatsEvent) => {
     statsRef.current = s;
     setStats(s);
-    setSeekValue(s.timestamp);
+    syncSeekValue(s.timestamp);
     const h = historyRef.current;
     if (e?.resetHistory) {
       h.length = 0;
@@ -996,7 +1055,10 @@ export default function App() {
                   max={duration || 0}
                   step={0.001}
                   value={Math.min(seekValue, duration || 0)}
-                  disabled={!stats || loading || exporting || duration <= 0}
+                  disabled={loading || exporting || duration <= 0}
+                  onPointerDown={(e) => {
+                    if (e.button === 0 && e.isPrimary) seekPointerRef.current = e.pointerId;
+                  }}
                   onChange={(e) => seek(parseFloat(e.target.value))}
                   aria-label={t("シーク", "Seek")}
                 />

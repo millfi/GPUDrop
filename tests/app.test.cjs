@@ -2,6 +2,77 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createApp } = require('./helpers.cjs');
 
+for (const endEvent of ['pointerup', 'pointercancel']) {
+  test(`seek thumb follows the drag until ${endEvent} even when frames lag`, async () => {
+    const app = createApp();
+    app.find(n => n.props?.type === 'file').props.onChange({ target: { files: [{ name: 'capture.mp4' }] } });
+    app.render();
+    const slider = () => app.find(n => n.props?.['aria-label'] === 'Seek').props;
+    const player = app.players[0];
+    const targets = [];
+    player.seek = async timestamp => { targets.push(timestamp); };
+    const frame = timestamp => player.options.onStats({ timestamp, fps: 30, frameTime: 1 / 30 });
+
+    slider().onPointerDown({ pointerId: 1, button: 0, isPrimary: true });
+    slider().onChange({ target: { value: '2' } });
+    app.render();
+    assert.equal(slider().disabled, false);
+    slider().onChange({ target: { value: '6' } });
+    frame(2);
+    app.render();
+    assert.deepEqual(targets, []);
+    assert.equal(slider().value, 6);
+
+    app.document.dispatchEvent(Object.assign(new Event(endEvent), { pointerId: 1 }));
+    assert.deepEqual(targets, [6]);
+    await new Promise(setImmediate);
+    frame(6.1);
+    app.render();
+    assert.equal(slider().value, 6.1);
+  });
+}
+
+test('slow previews skip intermediate positions and preserve the released target', async () => {
+  let preview;
+  const app = createApp({ timers: {
+    setTimeout(fn) { assert.equal(preview, undefined); preview = fn; return 1; },
+    clearTimeout() { preview = undefined; },
+  } });
+  app.find(n => n.props?.type === 'file').props.onChange({ target: { files: [{ name: 'capture.mp4' }] } });
+  app.render();
+  const slider = () => app.find(n => n.props?.['aria-label'] === 'Seek').props;
+  const move = value => slider().onChange({ target: { value: String(value) } });
+  const player = app.players[0];
+  const targets = [];
+  let complete;
+  player.seek = timestamp => new Promise(resolve => {
+    targets.push(timestamp);
+    complete = resolve;
+  });
+  slider().onPointerDown({ pointerId: 1, button: 0, isPrimary: true });
+  move(1);
+  move(2);
+  preview();
+  preview = undefined;
+  for (let i = 3; i <= 9; i++) move(i);
+  app.document.dispatchEvent(Object.assign(new Event('pointerup'), { pointerId: 1 }));
+  player.options.onReady({ timestamp: 2, duration: 10 });
+  player.options.onStats({ timestamp: 2, fps: 30, frameTime: 1 / 30 });
+  app.render();
+  assert.equal(slider().value, 9);
+  assert.equal(slider().disabled, false);
+  assert.deepEqual(targets, [2]);
+  complete();
+  await new Promise(setImmediate);
+  assert.deepEqual(targets, [2, 9]);
+  player.options.onStats({ timestamp: 8.99, fps: 30, frameTime: 1 / 30 });
+  complete();
+  await new Promise(setImmediate);
+  app.render();
+  assert.equal(slider().value, 8.99);
+  assert.equal(app.find(n => n.props?.['aria-label'] === 'Play').props.disabled, false);
+});
+
 test('paused playback can export the file independently of the seek position', async () => {
   const app = createApp();
   const file = { name: 'capture.mp4' };
